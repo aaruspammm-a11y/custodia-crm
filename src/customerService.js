@@ -5,6 +5,7 @@ import {
   validateCustomerInput,
   validateInteractionInput,
 } from './validation.js';
+import { FirestoreDatabase } from './firestoreStore.js';
 
 const SORT_COLUMNS = new Set([
   'full_name',
@@ -19,21 +20,54 @@ const SORT_COLUMNS = new Set([
 export class CustomerService {
   constructor(db) {
     this.db = db;
+    this.isFirestore = db instanceof FirestoreDatabase;
   }
 
-  logAudit(action, entityType, entityId, details = '') {
-    this.db.state.audit_logs.push({
-      id: this.db.state.nextAuditId++,
+  async getCustomers() {
+    if (this.isFirestore) {
+      await this.db.ensureSeeded();
+      return this.db.listCollection('customers');
+    }
+    return this.db.state.customers;
+  }
+
+  async getInteractions() {
+    if (this.isFirestore) {
+      await this.db.ensureSeeded();
+      return this.db.listCollection('interactions');
+    }
+    return this.db.state.interactions;
+  }
+
+  async getAuditLogs() {
+    if (this.isFirestore) {
+      await this.db.ensureSeeded();
+      return this.db.listCollection('audit_logs');
+    }
+    return this.db.state.audit_logs;
+  }
+
+  async logAudit(action, entityType, entityId, details = '', actor = 'system') {
+    const entry = {
+      id: Date.now() * 1000 + Math.floor(Math.random() * 1000),
       action,
       entity_type: entityType,
       entity_id: entityId,
       details,
+      actor,
       created_at: new Date().toISOString(),
-    });
+    };
+
+    if (this.isFirestore) {
+      await this.db.putDoc('audit_logs', String(entry.id), entry);
+    } else {
+      this.db.state.audit_logs.push(entry);
+      this.db.persist();
+    }
   }
 
-  getStats() {
-    const customers = this.db.state.customers;
+  async getStats() {
+    const customers = await this.getCustomers();
     const total = customers.length;
     const totalLtv = customers.reduce((sum, c) => sum + (Number(c.lifetime_value) || 0), 0);
     const avgLtv = total ? totalLtv / total : 0;
@@ -60,8 +94,8 @@ export class CustomerService {
     };
   }
 
-  listCustomers({ q = '', status = '', tier = '', consent = '', sortBy = 'updated_at', sortDir = 'desc', limit = 50, offset = 0 } = {}) {
-    let items = this.db.state.customers;
+  async listCustomers({ q = '', status = '', tier = '', consent = '', sortBy = 'updated_at', sortDir = 'desc', limit = 50, offset = 0 } = {}) {
+    let items = await this.getCustomers();
 
     if (q && q.trim()) {
       const term = q.trim().toLowerCase();
@@ -103,15 +137,18 @@ export class CustomerService {
     };
   }
 
-  getCustomerById(id) {
-    const customer = this.db.state.customers.find((c) => c.id === id);
+  async getCustomerById(id) {
+    const customers = await this.getCustomers();
+    const customer = customers.find((c) => c.id === id);
     if (!customer) return null;
 
-    const interactions = this.db.state.interactions
+    const allInteractions = await this.getInteractions();
+    const interactions = allInteractions
       .filter((i) => i.customer_id === id)
       .sort((a, b) => b.occurred_at.localeCompare(a.occurred_at));
 
-    const auditHistory = this.db.state.audit_logs
+    const allAudits = await this.getAuditLogs();
+    const auditHistory = allAudits
       .filter((a) => a.entity_id === id)
       .sort((a, b) => b.id - a.id)
       .slice(0, 25);
@@ -125,15 +162,14 @@ export class CustomerService {
     };
   }
 
-  createCustomer(input) {
+  async createCustomer(input, actor = 'system') {
     const { valid, errors, data } = validateCustomerInput(input, { partial: false });
     if (!valid) {
       return { ok: false, status: 400, errors };
     }
 
-    const existing = this.db.state.customers.find(
-      (c) => c.email.toLowerCase() === data.email.toLowerCase()
-    );
+    const customers = await this.getCustomers();
+    const existing = customers.find((c) => c.email.toLowerCase() === data.email.toLowerCase());
     if (existing) {
       return { ok: false, status: 409, errors: [`A customer with email ${data.email} already exists`] };
     }
@@ -149,29 +185,32 @@ export class CustomerService {
       updated_at: now,
     };
 
-    this.db.state.customers.push(record);
-    this.logAudit('CREATE', 'customer', id, `Created customer ${data.full_name} (${data.email})`);
-    this.db.persist();
+    if (this.isFirestore) {
+      await this.db.putDoc('customers', id, record);
+    } else {
+      this.db.state.customers.push(record);
+      this.db.persist();
+    }
 
-    return { ok: true, status: 201, customer: this.getCustomerById(id) };
+    await this.logAudit('CREATE', 'customer', id, `Created customer ${data.full_name} (${data.email})`, actor);
+    return { ok: true, status: 201, customer: await this.getCustomerById(id) };
   }
 
-  updateCustomer(id, input) {
-    const idx = this.db.state.customers.findIndex((c) => c.id === id);
+  async updateCustomer(id, input, actor = 'system') {
+    const customers = await this.getCustomers();
+    const idx = customers.findIndex((c) => c.id === id);
     if (idx === -1) {
       return { ok: false, status: 404, errors: ['Customer not found'] };
     }
 
-    const existing = this.db.state.customers[idx];
+    const existing = customers[idx];
     const { valid, errors, data } = validateCustomerInput(input, { partial: true });
     if (!valid) {
       return { ok: false, status: 400, errors };
     }
 
     if (data.email && data.email !== existing.email.toLowerCase()) {
-      const dup = this.db.state.customers.find(
-        (c) => c.email.toLowerCase() === data.email && c.id !== id
-      );
+      const dup = customers.find((c) => c.email.toLowerCase() === data.email && c.id !== id);
       if (dup) {
         return { ok: false, status: 409, errors: [`Email ${data.email} is already assigned to another customer`] };
       }
@@ -179,42 +218,56 @@ export class CustomerService {
 
     const keys = Object.keys(data);
     if (keys.length === 0) {
-      return { ok: true, status: 200, customer: this.getCustomerById(id) };
+      return { ok: true, status: 200, customer: await this.getCustomerById(id) };
     }
 
     const updated = { ...existing, ...data, updated_at: new Date().toISOString() };
     if (data.consent_marketing !== undefined) updated.consent_marketing = Boolean(data.consent_marketing);
     if (data.consent_analytics !== undefined) updated.consent_analytics = Boolean(data.consent_analytics);
 
-    this.db.state.customers[idx] = updated;
-    this.logAudit('UPDATE', 'customer', id, `Updated fields: ${keys.join(', ')}`);
-    this.db.persist();
+    if (this.isFirestore) {
+      await this.db.putDoc('customers', id, updated);
+    } else {
+      this.db.state.customers[idx] = updated;
+      this.db.persist();
+    }
 
-    return { ok: true, status: 200, customer: this.getCustomerById(id) };
+    await this.logAudit('UPDATE', 'customer', id, `Updated fields: ${keys.join(', ')}`, actor);
+    return { ok: true, status: 200, customer: await this.getCustomerById(id) };
   }
 
-  deleteCustomer(id, { gdprErase = false } = {}) {
-    const idx = this.db.state.customers.findIndex((c) => c.id === id);
+  async deleteCustomer(id, { gdprErase = false, actor = 'system' } = {}) {
+    const customers = await this.getCustomers();
+    const idx = customers.findIndex((c) => c.id === id);
     if (idx === -1) {
       return { ok: false, status: 404, errors: ['Customer not found'] };
     }
 
-    const existing = this.db.state.customers[idx];
-    this.db.state.customers.splice(idx, 1);
-    this.db.state.interactions = this.db.state.interactions.filter((i) => i.customer_id !== id);
-    this.logAudit(
+    const existing = customers[idx];
+    if (this.isFirestore) {
+      await this.db.deleteDoc('customers', id);
+      const interactions = (await this.getInteractions()).filter((i) => i.customer_id === id);
+      await Promise.all(interactions.map((i) => this.db.deleteDoc('interactions', i.id)));
+    } else {
+      this.db.state.customers.splice(idx, 1);
+      this.db.state.interactions = this.db.state.interactions.filter((i) => i.customer_id !== id);
+      this.db.persist();
+    }
+
+    await this.logAudit(
       gdprErase ? 'GDPR_ERASE' : 'DELETE',
       'customer',
       id,
-      `${gdprErase ? 'GDPR right-to-erasure executed' : 'Deleted customer'}: ${existing.full_name} (${existing.email})`
+      `${gdprErase ? 'GDPR right-to-erasure executed' : 'Deleted customer'}: ${existing.full_name} (${existing.email})`,
+      actor
     );
-    this.db.persist();
 
     return { ok: true, status: 200 };
   }
 
-  addInteraction(customerId, input) {
-    const customer = this.db.state.customers.find((c) => c.id === customerId);
+  async addInteraction(customerId, input, actor = 'system') {
+    const customers = await this.getCustomers();
+    const customer = customers.find((c) => c.id === customerId);
     if (!customer) {
       return { ok: false, status: 404, errors: ['Customer not found'] };
     }
@@ -225,37 +278,46 @@ export class CustomerService {
     }
 
     const now = new Date().toISOString();
-    this.db.state.interactions.push({
+    const interaction = {
       id: randomUUID(),
       customer_id: customerId,
       type: data.type,
       summary: data.summary,
       amount: data.amount,
       occurred_at: now,
-    });
+    };
 
     if (data.type === 'purchase' && data.amount > 0) {
       customer.lifetime_value = Math.round(((Number(customer.lifetime_value) || 0) + data.amount) * 100) / 100;
     }
     customer.updated_at = now;
 
-    this.logAudit(
+    if (this.isFirestore) {
+      await Promise.all([
+        this.db.putDoc('interactions', interaction.id, interaction),
+        this.db.putDoc('customers', customerId, customer),
+      ]);
+    } else {
+      this.db.state.interactions.push(interaction);
+      this.db.persist();
+    }
+
+    await this.logAudit(
       'UPDATE',
       'customer',
       customerId,
-      `Logged ${data.type} interaction${data.amount > 0 ? ` ($${data.amount})` : ''}: ${data.summary}`
+      `Logged ${data.type} interaction${data.amount > 0 ? ` ($${data.amount})` : ''}: ${data.summary}`,
+      actor
     );
-    this.db.persist();
 
-    return { ok: true, status: 201, customer: this.getCustomerById(customerId) };
+    return { ok: true, status: 201, customer: await this.getCustomerById(customerId) };
   }
 
-  exportCustomerDsar(id) {
-    const customer = this.getCustomerById(id);
+  async exportCustomerDsar(id, actor = 'system') {
+    const customer = await this.getCustomerById(id);
     if (!customer) return null;
 
-    this.logAudit('EXPORT', 'customer', id, `Exported GDPR DSAR package for ${customer.email}`);
-    this.db.persist();
+    await this.logAudit('EXPORT', 'customer', id, `Exported GDPR DSAR package for ${customer.email}`, actor);
 
     return {
       exported_at: new Date().toISOString(),
@@ -282,8 +344,8 @@ export class CustomerService {
     };
   }
 
-  exportCsv(filters = {}) {
-    const { items } = this.listCustomers({ ...filters, limit: 10000, offset: 0 });
+  async exportCsv(filters = {}, actor = 'system') {
+    const { items } = await this.listCustomers({ ...filters, limit: 10000, offset: 0 });
     const headers = [
       'id', 'full_name', 'email', 'phone', 'company', 'job_title',
       'status', 'tier', 'lifetime_value', 'country',
@@ -304,12 +366,11 @@ export class CustomerService {
       lines.push(row.map(escapeCsvCell).join(','));
     }
 
-    this.logAudit('EXPORT', 'customer_batch', 'csv', `Exported ${items.length} customer records to CSV`);
-    this.db.persist();
+    await this.logAudit('EXPORT', 'customer_batch', 'csv', `Exported ${items.length} customer records to CSV`, actor);
     return lines.join('\r\n');
   }
 
-  importCsv(csvText) {
+  async importCsv(csvText, actor = 'system') {
     const rows = parseCsv(csvText);
     if (rows.length === 0) {
       return { ok: false, status: 400, errors: ['CSV must contain a header row and at least one data row'] };
@@ -337,7 +398,7 @@ export class CustomerService {
         notes: raw.notes || '',
       };
 
-      const res = this.createCustomer(payload);
+      const res = await this.createCustomer(payload, actor);
       if (res.ok) {
         imported++;
       } else {
@@ -346,8 +407,7 @@ export class CustomerService {
       }
     }
 
-    this.logAudit('IMPORT', 'customer_batch', 'csv', `CSV import: ${imported} imported, ${skipped} skipped`);
-    this.db.persist();
+    await this.logAudit('IMPORT', 'customer_batch', 'csv', `CSV import: ${imported} imported, ${skipped} skipped`, actor);
     return {
       ok: true,
       status: 200,
@@ -357,10 +417,9 @@ export class CustomerService {
     };
   }
 
-  listAuditLogs(limit = 50) {
+  async listAuditLogs(limit = 50) {
     const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 200);
-    return [...this.db.state.audit_logs]
-      .sort((a, b) => b.id - a.id)
-      .slice(0, safeLimit);
+    const logs = await this.getAuditLogs();
+    return [...logs].sort((a, b) => b.id - a.id).slice(0, safeLimit);
   }
 }

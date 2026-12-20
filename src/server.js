@@ -4,6 +4,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDatabase } from './db.js';
 import { CustomerService } from './customerService.js';
+import { FirestoreDatabase } from './firestoreStore.js';
+import {
+  FIREBASE_WEB_CONFIG,
+  loadServiceAccount,
+  verifyFirebaseIdToken,
+} from './firebaseAuth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
@@ -80,9 +86,12 @@ function serveStatic(reqPath, res) {
   });
 }
 
-export function createApp({ dbPath, seed = true } = {}) {
-  const db = createDatabase(dbPath, { seed });
+export function createApp({ dbPath, seed = true, requireAuth } = {}) {
+  const hasFirebase = Boolean(loadServiceAccount());
+  const useFirestore = dbPath !== ':memory:' && hasFirebase;
+  const db = useFirestore ? new FirestoreDatabase() : createDatabase(dbPath, { seed });
   const service = new CustomerService(db);
+  const authEnabled = requireAuth !== undefined ? requireAuth : useFirestore;
 
   const handleRequest = async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -91,20 +100,41 @@ export function createApp({ dbPath, seed = true } = {}) {
 
     try {
       if (pathname === '/api/health' && method === 'GET') {
-        return sendJson(res, 200, { status: 'ok', timestamp: new Date().toISOString() });
+        return sendJson(res, 200, {
+          status: 'ok',
+          storage: useFirestore ? 'firestore' : 'local',
+          authEnabled,
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      if (pathname === '/api/auth/config' && method === 'GET') {
+        return sendJson(res, 200, {
+          authEnabled,
+          firebase: FIREBASE_WEB_CONFIG,
+        });
+      }
+
+      let actor = 'system';
+      if (pathname.startsWith('/api/') && authEnabled) {
+        const authHeader = req.headers.authorization || '';
+        const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const user = await verifyFirebaseIdToken(bearerToken);
+        req.user = user;
+        actor = user.email || user.uid;
       }
 
       if (pathname === '/api/stats' && method === 'GET') {
-        return sendJson(res, 200, service.getStats());
+        return sendJson(res, 200, await service.getStats());
       }
 
       if (pathname === '/api/audit-logs' && method === 'GET') {
         const limit = url.searchParams.get('limit') || 50;
-        return sendJson(res, 200, { items: service.listAuditLogs(limit) });
+        return sendJson(res, 200, { items: await service.listAuditLogs(limit) });
       }
 
       if (pathname === '/api/customers' && method === 'GET') {
-        const result = service.listCustomers({
+        const result = await service.listCustomers({
           q: url.searchParams.get('q') || '',
           status: url.searchParams.get('status') || '',
           tier: url.searchParams.get('tier') || '',
@@ -119,18 +149,21 @@ export function createApp({ dbPath, seed = true } = {}) {
 
       if (pathname === '/api/customers' && method === 'POST') {
         const body = await readJsonBody(req);
-        const result = service.createCustomer(body);
+        const result = await service.createCustomer(body, actor);
         if (!result.ok) return sendJson(res, result.status, { errors: result.errors });
         return sendJson(res, 201, result.customer);
       }
 
       if (pathname === '/api/export/csv' && method === 'GET') {
-        const csv = service.exportCsv({
-          q: url.searchParams.get('q') || '',
-          status: url.searchParams.get('status') || '',
-          tier: url.searchParams.get('tier') || '',
-          consent: url.searchParams.get('consent') || '',
-        });
+        const csv = await service.exportCsv(
+          {
+            q: url.searchParams.get('q') || '',
+            status: url.searchParams.get('status') || '',
+            tier: url.searchParams.get('tier') || '',
+            consent: url.searchParams.get('consent') || '',
+          },
+          actor
+        );
         res.writeHead(200, {
           'Content-Type': 'text/csv; charset=utf-8',
           'Content-Disposition': 'attachment; filename="customers-export.csv"',
@@ -148,7 +181,7 @@ export function createApp({ dbPath, seed = true } = {}) {
         } else {
           csvText = await readBody(req);
         }
-        const result = service.importCsv(csvText);
+        const result = await service.importCsv(csvText, actor);
         if (!result.ok) return sendJson(res, result.status, { errors: result.errors });
         return sendJson(res, 200, result);
       }
@@ -157,19 +190,19 @@ export function createApp({ dbPath, seed = true } = {}) {
       if (customerMatch) {
         const id = decodeURIComponent(customerMatch[1]);
         if (method === 'GET') {
-          const customer = service.getCustomerById(id);
+          const customer = await service.getCustomerById(id);
           if (!customer) return sendJson(res, 404, { error: 'Customer not found' });
           return sendJson(res, 200, customer);
         }
         if (method === 'PATCH') {
           const body = await readJsonBody(req);
-          const result = service.updateCustomer(id, body);
+          const result = await service.updateCustomer(id, body, actor);
           if (!result.ok) return sendJson(res, result.status, { errors: result.errors });
           return sendJson(res, 200, result.customer);
         }
         if (method === 'DELETE') {
           const gdprErase = url.searchParams.get('gdpr') === 'true';
-          const result = service.deleteCustomer(id, { gdprErase });
+          const result = await service.deleteCustomer(id, { gdprErase, actor });
           if (!result.ok) return sendJson(res, result.status, { errors: result.errors });
           return sendJson(res, 200, { deleted: true, gdprErase });
         }
@@ -179,7 +212,7 @@ export function createApp({ dbPath, seed = true } = {}) {
       if (interactionMatch && method === 'POST') {
         const id = decodeURIComponent(interactionMatch[1]);
         const body = await readJsonBody(req);
-        const result = service.addInteraction(id, body);
+        const result = await service.addInteraction(id, body, actor);
         if (!result.ok) return sendJson(res, result.status, { errors: result.errors });
         return sendJson(res, 201, result.customer);
       }
@@ -187,7 +220,7 @@ export function createApp({ dbPath, seed = true } = {}) {
       const dsarMatch = pathname.match(/^\/api\/customers\/([^/]+)\/export$/);
       if (dsarMatch && method === 'GET') {
         const id = decodeURIComponent(dsarMatch[1]);
-        const pkg = service.exportCustomerDsar(id);
+        const pkg = await service.exportCustomerDsar(id, actor);
         if (!pkg) return sendJson(res, 404, { error: 'Customer not found' });
         const body = JSON.stringify(pkg, null, 2);
         res.writeHead(200, {

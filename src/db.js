@@ -53,6 +53,17 @@ export function createDatabase(
   };
 }
 
+export function getSeedData() {
+  const state = {
+    customers: [],
+    interactions: [],
+    audit_logs: [],
+    nextAuditId: 1,
+  };
+  seedSampleData(state);
+  return state;
+}
+
 function seedSampleData(state) {
   const now = new Date();
   const daysAgo = (d) => new Date(now.getTime() - d * 86400_000).toISOString();

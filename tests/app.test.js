@@ -24,7 +24,7 @@ test('CSV parser and escaper handle quoted commas and quotes', () => {
 });
 
 test('HTTP API supports full customer lifecycle, interactions, CSV import/export, and GDPR compliance', async () => {
-  const { server, db } = createApp({ dbPath: ':memory:', seed: true });
+  const { server, db } = createApp({ dbPath: ':memory:', seed: true, requireAuth: false });
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
@@ -130,6 +130,32 @@ test('HTTP API supports full customer lifecycle, interactions, CSV import/export
     const auditRes = await fetch(`${baseUrl}/api/audit-logs`);
     const audit = await auditRes.json();
     assert.ok(audit.items.some((a) => a.action === 'GDPR_ERASE' && a.entity_id === created.id));
+  } finally {
+    server.close();
+    db.close();
+  }
+});
+
+test('HTTP API enforces Firebase authentication when requireAuth is enabled', async () => {
+  const { server, db } = createApp({ dbPath: ':memory:', seed: false, requireAuth: true });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const cfgRes = await fetch(`${baseUrl}/api/auth/config`);
+    assert.equal(cfgRes.status, 200);
+    const cfg = await cfgRes.json();
+    assert.equal(cfg.authEnabled, true);
+    assert.equal(cfg.firebase.projectId, 'clientdata12344');
+
+    const unauthRes = await fetch(`${baseUrl}/api/customers`);
+    assert.equal(unauthRes.status, 401);
+
+    const badTokenRes = await fetch(`${baseUrl}/api/stats`, {
+      headers: { Authorization: 'Bearer invalid.jwt.token' },
+    });
+    assert.equal(badTokenRes.status, 401);
   } finally {
     server.close();
     db.close();

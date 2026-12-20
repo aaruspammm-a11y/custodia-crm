@@ -10,6 +10,10 @@ const state = {
   total: 0,
   selectedCustomerId: null,
   currentCustomer: null,
+  authEnabled: false,
+  authMode: 'signin',
+  authInstance: null,
+  currentUser: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -56,9 +60,16 @@ function showToast(message, isError = false) {
   setTimeout(() => toast.remove(), 3500);
 }
 
+async function getAuthHeaders() {
+  if (!state.authEnabled || !state.currentUser) return {};
+  const token = await state.currentUser.getIdToken();
+  return { Authorization: `Bearer ${token}` };
+}
+
 async function api(path, options = {}) {
+  const authHeaders = await getAuthHeaders();
   const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    headers: { 'Content-Type': 'application/json', ...authHeaders, ...(options.headers || {}) },
     ...options,
   });
   if (!res.ok) {
@@ -73,6 +84,23 @@ async function api(path, options = {}) {
   }
   const ct = res.headers.get('content-type') || '';
   return ct.includes('application/json') ? res.json() : res.text();
+}
+
+async function downloadAuthenticatedFile(path, filename) {
+  const authHeaders = await getAuthHeaders();
+  const res = await fetch(path, { headers: authHeaders });
+  if (!res.ok) {
+    throw new Error(`Export failed (${res.status})`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 async function loadStats() {
@@ -388,8 +416,12 @@ el('btn-drawer-edit').addEventListener('click', () => {
 
 el('btn-drawer-dsar').addEventListener('click', () => {
   if (!state.selectedCustomerId) return;
-  window.location.href = `/api/customers/${encodeURIComponent(state.selectedCustomerId)}/export`;
-  showToast('Exported GDPR DSAR package');
+  downloadAuthenticatedFile(
+    `/api/customers/${encodeURIComponent(state.selectedCustomerId)}/export`,
+    `dsar-${state.selectedCustomerId}.json`
+  )
+    .then(() => showToast('Exported GDPR DSAR package'))
+    .catch((err) => showToast(err.message, true));
 });
 
 el('btn-drawer-erase').addEventListener('click', async () => {
@@ -444,8 +476,9 @@ el('btn-export').addEventListener('click', () => {
     tier: state.tier,
     consent: state.consent,
   });
-  window.location.href = `/api/export/csv?${params.toString()}`;
-  showToast('Downloading CSV export');
+  downloadAuthenticatedFile(`/api/export/csv?${params.toString()}`, 'customers-export.csv')
+    .then(() => showToast('Downloading CSV export'))
+    .catch((err) => showToast(err.message, true));
 });
 
 el('btn-import').addEventListener('click', () => {
@@ -503,4 +536,100 @@ el('btn-audit').addEventListener('click', async () => {
   openModal('audit-modal');
 });
 
-refreshAll().catch((err) => showToast(err.message, true));
+function setAuthMode(mode) {
+  state.authMode = mode;
+  el('tab-signin').classList.toggle('active', mode === 'signin');
+  el('tab-signup').classList.toggle('active', mode === 'signup');
+  el('tab-signin').setAttribute('aria-selected', String(mode === 'signin'));
+  el('tab-signup').setAttribute('aria-selected', String(mode === 'signup'));
+  el('auth-submit-btn').textContent = mode === 'signin' ? 'Sign In' : 'Create Account';
+  el('auth-error').classList.add('hidden');
+}
+
+el('tab-signin').addEventListener('click', () => setAuthMode('signin'));
+el('tab-signup').addEventListener('click', () => setAuthMode('signup'));
+
+async function bootstrap() {
+  const cfgRes = await fetch('/api/auth/config');
+  const cfg = await cfgRes.json();
+  state.authEnabled = Boolean(cfg.authEnabled);
+
+  if (!state.authEnabled) {
+    el('auth-screen').classList.add('hidden');
+    el('app-shell').classList.remove('hidden');
+    await refreshAll();
+    return;
+  }
+
+  const [{ initializeApp }, {
+    getAuth,
+    onAuthStateChanged,
+    signInWithEmailAndPassword,
+    createUserWithEmailAndPassword,
+    GoogleAuthProvider,
+    signInWithPopup,
+    signOut,
+  }] = await Promise.all([
+    import('https://www.gstatic.com/firebasejs/11.1.0/firebase-app.js'),
+    import('https://www.gstatic.com/firebasejs/11.1.0/firebase-auth.js'),
+  ]);
+
+  const app = initializeApp(cfg.firebase);
+  const auth = getAuth(app);
+  state.authInstance = auth;
+
+  el('auth-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    el('auth-error').classList.add('hidden');
+    const email = el('auth-email').value.trim();
+    const password = el('auth-password').value;
+    try {
+      if (state.authMode === 'signin') {
+        await signInWithEmailAndPassword(auth, email, password);
+      } else {
+        await createUserWithEmailAndPassword(auth, email, password);
+      }
+    } catch (err) {
+      el('auth-error').textContent = err.message.replace(/^Firebase:\s*/i, '');
+      el('auth-error').classList.remove('hidden');
+    }
+  });
+
+  el('btn-google-signin').addEventListener('click', async () => {
+    el('auth-error').classList.add('hidden');
+    try {
+      await signInWithPopup(auth, new GoogleAuthProvider());
+    } catch (err) {
+      el('auth-error').textContent = err.message.replace(/^Firebase:\s*/i, '');
+      el('auth-error').classList.remove('hidden');
+    }
+  });
+
+  el('btn-signout').addEventListener('click', async () => {
+    await signOut(auth);
+    closeDrawer();
+  });
+
+  onAuthStateChanged(auth, async (user) => {
+    state.currentUser = user;
+    if (user) {
+      el('auth-screen').classList.add('hidden');
+      el('app-shell').classList.remove('hidden');
+      el('user-badge').textContent = user.email || user.displayName || 'Signed In';
+      el('user-badge').classList.remove('hidden');
+      el('btn-signout').classList.remove('hidden');
+      try {
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    } else {
+      el('app-shell').classList.add('hidden');
+      el('auth-screen').classList.remove('hidden');
+      el('user-badge').classList.add('hidden');
+      el('btn-signout').classList.add('hidden');
+    }
+  });
+}
+
+bootstrap().catch((err) => showToast(err.message, true));
