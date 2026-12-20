@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Custodia — Business Customer Data & CRM</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">C</div>
+        <div>
+          <h1>Custodia</h1>
+          <p class="subtitle">Business Customer Data &amp; Compliance Hub</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-audit" class="btn btn-ghost" type="button">Audit Log</button>
+        <button id="btn-import" class="btn btn-secondary" type="button">Import CSV</button>
+        <button id="btn-export" class="btn btn-secondary" type="button">Export CSV</button>
+        <button id="btn-add-customer" class="btn btn-primary" type="button">+ Add Customer</button>
+      </div>
+    </header>
+
+    <main class="main-content">
+      <section class="kpi-grid" aria-label="Customer Metrics">
+        <article class="kpi-card">
+          <span class="kpi-label">Total Customers</span>
+          <strong id="kpi-total" class="kpi-value">0</strong>
+          <span id="kpi-at-risk" class="kpi-sub">0 at risk</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Total Lifetime Value</span>
+          <strong id="kpi-ltv" class="kpi-value">$0</strong>
+          <span id="kpi-avg-ltv" class="kpi-sub">Avg $0 / account</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Active &amp; VIP Accounts</span>
+          <strong id="kpi-active" class="kpi-value">0</strong>
+          <span id="kpi-active-pct" class="kpi-sub">0% of total</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Marketing Consent</span>
+          <strong id="kpi-consent" class="kpi-value">0%</strong>
+          <span id="kpi-consent-count" class="kpi-sub">0 opted in</span>
+        </article>
+      </section>
+
+      <section class="toolbar" aria-label="Filter and Search">
+        <div class="search-wrap">
+          <input id="filter-q" type="search" placeholder="Search by name, email, company, country, or tag..." aria-label="Search customers" />
+        </div>
+        <select id="filter-status" aria-label="Filter by status">
+          <option value="">All Statuses</option>
+          <option value="vip">VIP</option>
+          <option value="active">Active</option>
+          <option value="lead">Lead</option>
+          <option value="at_risk">At Risk</option>
+          <option value="churned">Churned</option>
+        </select>
+        <select id="filter-tier" aria-label="Filter by tier">
+          <option value="">All Tiers</option>
+          <option value="enterprise">Enterprise</option>
+          <option value="growth">Growth</option>
+          <option value="starter">Starter</option>
+        </select>
+        <select id="filter-consent" aria-label="Filter by marketing consent">
+          <option value="">All Consent</option>
+          <option value="marketing">Marketing Opt-In</option>
+          <option value="no_marketing">Opted Out</option>
+        </select>
+        <select id="sort-by" aria-label="Sort customers">
+          <option value="updated_at:desc">Recently Updated</option>
+          <option value="lifetime_value:desc">Highest LTV</option>
+          <option value="lifetime_value:asc">Lowest LTV</option>
+          <option value="full_name:asc">Name (A–Z)</option>
+          <option value="company:asc">Company (A–Z)</option>
+        </select>
+        <button id="btn-clear-filters" class="btn btn-ghost btn-sm" type="button">Reset</button>
+      </section>
+
+      <section class="table-card">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Customer</th>
+                <th>Company &amp; Role</th>
+                <th>Status</th>
+                <th>Tier</th>
+                <th class="num">Lifetime Value</th>
+                <th>Privacy Consent</th>
+                <th class="actions-col">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="customers-tbody">
+              <tr><td colspan="7" class="empty-state">Loading customers...</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="table-footer">
+          <span id="pagination-info" class="muted">Showing 0 of 0</span>
+          <div class="pagination-btns">
+            <button id="btn-prev" class="btn btn-ghost btn-sm" type="button" disabled>Previous</button>
+            <button id="btn-next" class="btn btn-ghost btn-sm" type="button" disabled>Next</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Customer Detail Slide-Over Drawer -->
+  <aside id="detail-drawer" class="drawer hidden" aria-hidden="true" aria-label="Customer Details">
+    <div class="drawer-backdrop" data-close-drawer></div>
+    <div class="drawer-panel">
+      <div class="drawer-header">
+        <div>
+          <h2 id="drawer-name">Customer Name</h2>
+          <p id="drawer-subtitle" class="muted"></p>
+        </div>
+        <button class="icon-btn" type="button" data-close-drawer aria-label="Close details">&times;</button>
+      </div>
+      <div class="drawer-body">
+        <div class="drawer-actions-bar">
+          <button id="btn-drawer-edit" class="btn btn-secondary btn-sm" type="button">Edit Profile</button>
+          <button id="btn-drawer-dsar" class="btn btn-secondary btn-sm" type="button">DSAR Export (JSON)</button>
+          <button id="btn-drawer-erase" class="btn btn-danger btn-sm" type="button">GDPR Erase</button>
+        </div>
+
+        <div class="detail-section">
+          <h3>Account Overview</h3>
+          <dl id="drawer-overview" class="kv-grid"></dl>
+        </div>
+
+        <div class="detail-section">
+          <h3>Data Privacy &amp; Consent</h3>
+          <div class="consent-toggles">
+            <label class="toggle-row">
+              <input id="toggle-marketing" type="checkbox" />
+              <span>Marketing Communications Opt-In</span>
+            </label>
+            <label class="toggle-row">
+              <input id="toggle-analytics" type="checkbox" />
+              <span>Product Analytics &amp; Telemetry</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="detail-section">
+          <h3>Log Interaction</h3>
+          <form id="interaction-form" class="interaction-form">
+            <div class="form-row">
+              <select id="int-type" required>
+                <option value="call">Call</option>
+                <option value="email">Email</option>
+                <option value="meeting">Meeting</option>
+                <option value="support">Support Ticket</option>
+                <option value="purchase">Purchase / Renewal</option>
+                <option value="note">Internal Note</option>
+              </select>
+              <input id="int-amount" type="number" min="0" step="0.01" placeholder="Amount ($ optional)" />
+            </div>
+            <div class="form-row">
+              <input id="int-summary" type="text" placeholder="Summary of touchpoint or purchase..." required />
+              <button class="btn btn-primary btn-sm" type="submit">Log</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="detail-section">
+          <h3>Interaction Timeline</h3>
+          <ul id="drawer-interactions" class="timeline"></ul>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Add / Edit Customer Modal -->
+  <div id="customer-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-backdrop" data-close-modal="customer-modal"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="modal-title">Add Customer</h2>
+        <button class="icon-btn" type="button" data-close-modal="customer-modal" aria-label="Close">&times;</button>
+      </div>
+      <form id="customer-form" class="modal-body">
+        <input type="hidden" id="cust-id" />
+        <div class="form-grid">
+          <label>Full Name *
+            <input id="cust-name" type="text" required placeholder="Elena Rostova" />
+          </label>
+          <label>Email Address *
+            <input id="cust-email" type="email" required placeholder="elena@company.com" />
+          </label>
+          <label>Phone
+            <input id="cust-phone" type="text" placeholder="+1 415 555 0100" />
+          </label>
+          <label>Company
+            <input id="cust-company" type="text" placeholder="Acme Corp" />
+          </label>
+          <label>Job Title
+            <input id="cust-title" type="text" placeholder="VP of Operations" />
+          </label>
+          <label>Country
+            <input id="cust-country" type="text" placeholder="United States" />
+          </label>
+          <label>Status
+            <select id="cust-status">
+              <option value="lead">Lead</option>
+              <option value="active">Active</option>
+              <option value="vip">VIP</option>
+              <option value="at_risk">At Risk</option>
+              <option value="churned">Churned</option>
+            </select>
+          </label>
+          <label>Tier
+            <select id="cust-tier">
+              <option value="starter">Starter</option>
+              <option value="growth">Growth</option>
+              <option value="enterprise">Enterprise</option>
+            </select>
+          </label>
+          <label>Lifetime Value ($)
+            <input id="cust-ltv" type="number" min="0" step="0.01" value="0" />
+          </label>
+          <label>Tags (comma-separated)
+            <input id="cust-tags" type="text" placeholder="enterprise, q4-renewal" />
+          </label>
+        </div>
+        <label class="full-width">Notes
+          <textarea id="cust-notes" rows="3" placeholder="Account context, preferences, or renewal notes..."></textarea>
+        </label>
+        <div class="consent-toggles inline">
+          <label class="toggle-row">
+            <input id="cust-consent-mkt" type="checkbox" />
+            <span>Marketing Opt-In</span>
+          </label>
+          <label class="toggle-row">
+            <input id="cust-consent-ana" type="checkbox" checked />
+            <span>Analytics Consent</span>
+          </label>
+        </div>
+        <p id="form-error" class="form-error hidden"></p>
+        <div class="modal-footer">
+          <button class="btn btn-ghost" type="button" data-close-modal="customer-modal">Cancel</button>
+          <button class="btn btn-primary" type="submit">Save Customer</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- CSV Import Modal -->
+  <div id="import-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="import-title">
+    <div class="modal-backdrop" data-close-modal="import-modal"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="import-title">Bulk Import Customers (CSV)</h2>
+        <button class="icon-btn" type="button" data-close-modal="import-modal" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">Upload a <code>.csv</code> file or paste CSV rows with headers such as <code>full_name,email,company,status,tier,lifetime_value,country</code>.</p>
+        <div class="import-controls">
+          <input id="csv-file-input" type="file" accept=".csv,text/csv" />
+          <button id="btn-sample-csv" class="btn btn-ghost btn-sm" type="button">Load Sample CSV</button>
+        </div>
+        <textarea id="csv-textarea" rows="8" placeholder="full_name,email,company,status,tier,lifetime_value,country"></textarea>
+        <div id="import-result" class="import-result hidden"></div>
+        <div class="modal-footer">
+          <button class="btn btn-ghost" type="button" data-close-modal="import-modal">Close</button>
+          <button id="btn-run-import" class="btn btn-primary" type="button">Import Records</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Audit Log Modal -->
+  <div id="audit-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="audit-title">
+    <div class="modal-backdrop" data-close-modal="audit-modal"></div>
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2 id="audit-title">Data Handling &amp; Compliance Audit Log</h2>
+        <button class="icon-btn" type="button" data-close-modal="audit-modal" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="table-wrap audit-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Timestamp</th>
+                <th>Action</th>
+                <th>Entity</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody id="audit-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <script src="/app.js" type="module"></script>
+</body>
+</html>

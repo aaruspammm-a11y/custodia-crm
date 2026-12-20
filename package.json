@@ -1,0 +1,14 @@
+{
+  "name": "custodia-crm",
+  "version": "1.0.0",
+  "description": "Business Customer Data Handling and Management Application",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
