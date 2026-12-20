@@ -84,7 +84,7 @@ export function createApp({ dbPath, seed = true } = {}) {
   const db = createDatabase(dbPath, { seed });
   const service = new CustomerService(db);
 
-  const server = http.createServer(async (req, res) => {
+  const handleRequest = async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const pathname = url.pathname;
     const method = req.method;
@@ -207,9 +207,11 @@ export function createApp({ dbPath, seed = true } = {}) {
       const status = err.status || 500;
       return sendJson(res, status, { error: err.message || 'Internal server error' });
     }
-  });
+  };
 
-  return { server, db, service };
+  const server = http.createServer(handleRequest);
+
+  return { server, db, service, handleRequest };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

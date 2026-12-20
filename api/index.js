@@ -1,7 +1,7 @@
 import { createApp } from '../src/server.js';
 
-const { server } = createApp();
+const { handleRequest } = createApp();
 
-export default function handler(req, res) {
-  server.emit('request', req, res);
+export default async function handler(req, res) {
+  return handleRequest(req, res);
 }
