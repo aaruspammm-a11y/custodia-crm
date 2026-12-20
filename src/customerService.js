@@ -6,31 +6,15 @@ import {
   validateInteractionInput,
 } from './validation.js';
 
-const SORT_COLUMNS = {
-  full_name: 'full_name',
-  company: 'company',
-  lifetime_value: 'lifetime_value',
-  updated_at: 'updated_at',
-  created_at: 'created_at',
-  status: 'status',
-  tier: 'tier',
-};
-
-function hydrateCustomer(row) {
-  if (!row) return null;
-  let tags = [];
-  try {
-    tags = JSON.parse(row.tags || '[]');
-  } catch {
-    tags = [];
-  }
-  return {
-    ...row,
-    consent_marketing: Boolean(row.consent_marketing),
-    consent_analytics: Boolean(row.consent_analytics),
-    tags,
-  };
-}
+const SORT_COLUMNS = new Set([
+  'full_name',
+  'company',
+  'lifetime_value',
+  'updated_at',
+  'created_at',
+  'status',
+  'tier',
+]);
 
 export class CustomerService {
   constructor(db) {
@@ -38,121 +22,104 @@ export class CustomerService {
   }
 
   logAudit(action, entityType, entityId, details = '') {
-    this.db
-      .prepare(
-        `INSERT INTO audit_logs (action, entity_type, entity_id, details, created_at)
-         VALUES (?, ?, ?, ?, ?)`
-      )
-      .run(action, entityType, entityId, details, new Date().toISOString());
+    this.db.state.audit_logs.push({
+      id: this.db.state.nextAuditId++,
+      action,
+      entity_type: entityType,
+      entity_id: entityId,
+      details,
+      created_at: new Date().toISOString(),
+    });
   }
 
   getStats() {
-    const summary = this.db
-      .prepare(`
-        SELECT
-          COUNT(*) AS total_customers,
-          COALESCE(SUM(lifetime_value), 0) AS total_ltv,
-          COALESCE(AVG(lifetime_value), 0) AS avg_ltv,
-          SUM(CASE WHEN status IN ('active', 'vip') THEN 1 ELSE 0 END) AS active_vip_count,
-          SUM(CASE WHEN status = 'at_risk' THEN 1 ELSE 0 END) AS at_risk_count,
-          SUM(CASE WHEN consent_marketing = 1 THEN 1 ELSE 0 END) AS marketing_consent_count
-        FROM customers
-      `)
-      .get();
+    const customers = this.db.state.customers;
+    const total = customers.length;
+    const totalLtv = customers.reduce((sum, c) => sum + (Number(c.lifetime_value) || 0), 0);
+    const avgLtv = total ? totalLtv / total : 0;
+    const activeVip = customers.filter((c) => c.status === 'active' || c.status === 'vip').length;
+    const atRisk = customers.filter((c) => c.status === 'at_risk').length;
+    const marketingConsent = customers.filter((c) => Boolean(c.consent_marketing)).length;
 
-    const byStatus = this.db
-      .prepare(`SELECT status, COUNT(*) AS count FROM customers GROUP BY status`)
-      .all();
-
-    const byTier = this.db
-      .prepare(`SELECT tier, COUNT(*) AS count FROM customers GROUP BY tier`)
-      .all();
+    const statusCounts = {};
+    const tierCounts = {};
+    for (const c of customers) {
+      statusCounts[c.status] = (statusCounts[c.status] || 0) + 1;
+      tierCounts[c.tier] = (tierCounts[c.tier] || 0) + 1;
+    }
 
     return {
-      total_customers: summary.total_customers || 0,
-      total_ltv: Math.round((summary.total_ltv || 0) * 100) / 100,
-      avg_ltv: Math.round((summary.avg_ltv || 0) * 100) / 100,
-      active_vip_count: summary.active_vip_count || 0,
-      at_risk_count: summary.at_risk_count || 0,
-      marketing_consent_count: summary.marketing_consent_count || 0,
-      by_status: byStatus,
-      by_tier: byTier,
+      total_customers: total,
+      total_ltv: Math.round(totalLtv * 100) / 100,
+      avg_ltv: Math.round(avgLtv * 100) / 100,
+      active_vip_count: activeVip,
+      at_risk_count: atRisk,
+      marketing_consent_count: marketingConsent,
+      by_status: Object.entries(statusCounts).map(([status, count]) => ({ status, count })),
+      by_tier: Object.entries(tierCounts).map(([tier, count]) => ({ tier, count })),
     };
   }
 
   listCustomers({ q = '', status = '', tier = '', consent = '', sortBy = 'updated_at', sortDir = 'desc', limit = 50, offset = 0 } = {}) {
-    const clauses = [];
-    const params = [];
+    let items = this.db.state.customers;
 
     if (q && q.trim()) {
-      const term = `%${q.trim().toLowerCase()}%`;
-      clauses.push(`(
-        LOWER(full_name) LIKE ? OR
-        LOWER(email) LIKE ? OR
-        LOWER(company) LIKE ? OR
-        LOWER(country) LIKE ? OR
-        LOWER(tags) LIKE ?
-      )`);
-      params.push(term, term, term, term, term);
+      const term = q.trim().toLowerCase();
+      items = items.filter(
+        (c) =>
+          (c.full_name || '').toLowerCase().includes(term) ||
+          (c.email || '').toLowerCase().includes(term) ||
+          (c.company || '').toLowerCase().includes(term) ||
+          (c.country || '').toLowerCase().includes(term) ||
+          (c.tags || []).some((t) => t.toLowerCase().includes(term))
+      );
     }
 
-    if (status) {
-      clauses.push('status = ?');
-      params.push(status);
-    }
+    if (status) items = items.filter((c) => c.status === status);
+    if (tier) items = items.filter((c) => c.tier === tier);
+    if (consent === 'marketing') items = items.filter((c) => Boolean(c.consent_marketing));
+    if (consent === 'no_marketing') items = items.filter((c) => !c.consent_marketing);
 
-    if (tier) {
-      clauses.push('tier = ?');
-      params.push(tier);
-    }
+    const col = SORT_COLUMNS.has(sortBy) ? sortBy : 'updated_at';
+    const dir = String(sortDir).toLowerCase() === 'asc' ? 1 : -1;
 
-    if (consent === 'marketing') {
-      clauses.push('consent_marketing = 1');
-    } else if (consent === 'no_marketing') {
-      clauses.push('consent_marketing = 0');
-    }
-
-    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const orderCol = SORT_COLUMNS[sortBy] || 'updated_at';
-    const orderDirection = String(sortDir).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
+    const sorted = [...items].sort((a, b) => {
+      const av = a[col];
+      const bv = b[col];
+      if (typeof av === 'number' && typeof bv === 'number') {
+        return (av - bv) * dir;
+      }
+      return String(av ?? '').localeCompare(String(bv ?? '')) * dir;
+    });
 
     const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 200);
     const safeOffset = Math.max(Number(offset) || 0, 0);
 
-    const totalRow = this.db
-      .prepare(`SELECT COUNT(*) AS total FROM customers ${whereSql}`)
-      .get(...params);
-
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM customers ${whereSql}
-         ORDER BY ${orderCol} ${orderDirection}
-         LIMIT ? OFFSET ?`
-      )
-      .all(...params, safeLimit, safeOffset);
-
     return {
-      items: rows.map(hydrateCustomer),
-      total: totalRow.total,
+      items: sorted.slice(safeOffset, safeOffset + safeLimit),
+      total: sorted.length,
       limit: safeLimit,
       offset: safeOffset,
     };
   }
 
   getCustomerById(id) {
-    const row = this.db.prepare('SELECT * FROM customers WHERE id = ?').get(id);
-    if (!row) return null;
+    const customer = this.db.state.customers.find((c) => c.id === id);
+    if (!customer) return null;
 
-    const interactions = this.db
-      .prepare('SELECT * FROM interactions WHERE customer_id = ? ORDER BY occurred_at DESC')
-      .all(id);
+    const interactions = this.db.state.interactions
+      .filter((i) => i.customer_id === id)
+      .sort((a, b) => b.occurred_at.localeCompare(a.occurred_at));
 
-    const auditHistory = this.db
-      .prepare('SELECT * FROM audit_logs WHERE entity_id = ? ORDER BY id DESC LIMIT 25')
-      .all(id);
+    const auditHistory = this.db.state.audit_logs
+      .filter((a) => a.entity_id === id)
+      .sort((a, b) => b.id - a.id)
+      .slice(0, 25);
 
     return {
-      ...hydrateCustomer(row),
+      ...customer,
+      consent_marketing: Boolean(customer.consent_marketing),
+      consent_analytics: Boolean(customer.consent_analytics),
       interactions,
       audit_history: auditHistory,
     };
@@ -164,58 +131,47 @@ export class CustomerService {
       return { ok: false, status: 400, errors };
     }
 
-    const existing = this.db
-      .prepare('SELECT id FROM customers WHERE LOWER(email) = LOWER(?)')
-      .get(data.email);
+    const existing = this.db.state.customers.find(
+      (c) => c.email.toLowerCase() === data.email.toLowerCase()
+    );
     if (existing) {
       return { ok: false, status: 409, errors: [`A customer with email ${data.email} already exists`] };
     }
 
     const id = randomUUID();
     const now = new Date().toISOString();
+    const record = {
+      id,
+      ...data,
+      consent_marketing: Boolean(data.consent_marketing),
+      consent_analytics: Boolean(data.consent_analytics),
+      created_at: now,
+      updated_at: now,
+    };
 
-    this.db.exec('BEGIN');
-    try {
-      this.db
-        .prepare(`
-          INSERT INTO customers (
-            id, full_name, email, phone, company, job_title, status, tier,
-            lifetime_value, country, consent_marketing, consent_analytics, tags, notes,
-            created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `)
-        .run(
-          id, data.full_name, data.email, data.phone, data.company, data.job_title,
-          data.status, data.tier, data.lifetime_value, data.country,
-          data.consent_marketing, data.consent_analytics, JSON.stringify(data.tags),
-          data.notes, now, now
-        );
-
-      this.logAudit('CREATE', 'customer', id, `Created customer ${data.full_name} (${data.email})`);
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    this.db.state.customers.push(record);
+    this.logAudit('CREATE', 'customer', id, `Created customer ${data.full_name} (${data.email})`);
+    this.db.persist();
 
     return { ok: true, status: 201, customer: this.getCustomerById(id) };
   }
 
   updateCustomer(id, input) {
-    const existing = this.db.prepare('SELECT * FROM customers WHERE id = ?').get(id);
-    if (!existing) {
+    const idx = this.db.state.customers.findIndex((c) => c.id === id);
+    if (idx === -1) {
       return { ok: false, status: 404, errors: ['Customer not found'] };
     }
 
+    const existing = this.db.state.customers[idx];
     const { valid, errors, data } = validateCustomerInput(input, { partial: true });
     if (!valid) {
       return { ok: false, status: 400, errors };
     }
 
     if (data.email && data.email !== existing.email.toLowerCase()) {
-      const dup = this.db
-        .prepare('SELECT id FROM customers WHERE LOWER(email) = LOWER(?) AND id != ?')
-        .get(data.email, id);
+      const dup = this.db.state.customers.find(
+        (c) => c.email.toLowerCase() === data.email && c.id !== id
+      );
       if (dup) {
         return { ok: false, status: 409, errors: [`Email ${data.email} is already assigned to another customer`] };
       }
@@ -226,57 +182,40 @@ export class CustomerService {
       return { ok: true, status: 200, customer: this.getCustomerById(id) };
     }
 
-    const now = new Date().toISOString();
-    const sets = [];
-    const values = [];
+    const updated = { ...existing, ...data, updated_at: new Date().toISOString() };
+    if (data.consent_marketing !== undefined) updated.consent_marketing = Boolean(data.consent_marketing);
+    if (data.consent_analytics !== undefined) updated.consent_analytics = Boolean(data.consent_analytics);
 
-    for (const key of keys) {
-      sets.push(`${key} = ?`);
-      values.push(key === 'tags' ? JSON.stringify(data[key]) : data[key]);
-    }
-    sets.push('updated_at = ?');
-    values.push(now, id);
-
-    this.db.exec('BEGIN');
-    try {
-      this.db.prepare(`UPDATE customers SET ${sets.join(', ')} WHERE id = ?`).run(...values);
-      this.logAudit('UPDATE', 'customer', id, `Updated fields: ${keys.join(', ')}`);
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    this.db.state.customers[idx] = updated;
+    this.logAudit('UPDATE', 'customer', id, `Updated fields: ${keys.join(', ')}`);
+    this.db.persist();
 
     return { ok: true, status: 200, customer: this.getCustomerById(id) };
   }
 
   deleteCustomer(id, { gdprErase = false } = {}) {
-    const existing = this.db.prepare('SELECT full_name, email FROM customers WHERE id = ?').get(id);
-    if (!existing) {
+    const idx = this.db.state.customers.findIndex((c) => c.id === id);
+    if (idx === -1) {
       return { ok: false, status: 404, errors: ['Customer not found'] };
     }
 
-    this.db.exec('BEGIN');
-    try {
-      this.db.prepare('DELETE FROM customers WHERE id = ?').run(id);
-      this.logAudit(
-        gdprErase ? 'GDPR_ERASE' : 'DELETE',
-        'customer',
-        id,
-        `${gdprErase ? 'GDPR right-to-erasure executed' : 'Deleted customer'}: ${existing.full_name} (${existing.email})`
-      );
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    const existing = this.db.state.customers[idx];
+    this.db.state.customers.splice(idx, 1);
+    this.db.state.interactions = this.db.state.interactions.filter((i) => i.customer_id !== id);
+    this.logAudit(
+      gdprErase ? 'GDPR_ERASE' : 'DELETE',
+      'customer',
+      id,
+      `${gdprErase ? 'GDPR right-to-erasure executed' : 'Deleted customer'}: ${existing.full_name} (${existing.email})`
+    );
+    this.db.persist();
 
     return { ok: true, status: 200 };
   }
 
   addInteraction(customerId, input) {
-    const existing = this.db.prepare('SELECT id, lifetime_value FROM customers WHERE id = ?').get(customerId);
-    if (!existing) {
+    const customer = this.db.state.customers.find((c) => c.id === customerId);
+    if (!customer) {
       return { ok: false, status: 404, errors: ['Customer not found'] };
     }
 
@@ -285,38 +224,28 @@ export class CustomerService {
       return { ok: false, status: 400, errors };
     }
 
-    const interactionId = randomUUID();
     const now = new Date().toISOString();
+    this.db.state.interactions.push({
+      id: randomUUID(),
+      customer_id: customerId,
+      type: data.type,
+      summary: data.summary,
+      amount: data.amount,
+      occurred_at: now,
+    });
 
-    this.db.exec('BEGIN');
-    try {
-      this.db
-        .prepare(
-          `INSERT INTO interactions (id, customer_id, type, summary, amount, occurred_at)
-           VALUES (?, ?, ?, ?, ?, ?)`
-        )
-        .run(interactionId, customerId, data.type, data.summary, data.amount, now);
-
-      if (data.type === 'purchase' && data.amount > 0) {
-        const newLtv = Math.round((existing.lifetime_value + data.amount) * 100) / 100;
-        this.db
-          .prepare('UPDATE customers SET lifetime_value = ?, updated_at = ? WHERE id = ?')
-          .run(newLtv, now, customerId);
-      } else {
-        this.db.prepare('UPDATE customers SET updated_at = ? WHERE id = ?').run(now, customerId);
-      }
-
-      this.logAudit(
-        'UPDATE',
-        'customer',
-        customerId,
-        `Logged ${data.type} interaction${data.amount > 0 ? ` ($${data.amount})` : ''}: ${data.summary}`
-      );
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
+    if (data.type === 'purchase' && data.amount > 0) {
+      customer.lifetime_value = Math.round(((Number(customer.lifetime_value) || 0) + data.amount) * 100) / 100;
     }
+    customer.updated_at = now;
+
+    this.logAudit(
+      'UPDATE',
+      'customer',
+      customerId,
+      `Logged ${data.type} interaction${data.amount > 0 ? ` ($${data.amount})` : ''}: ${data.summary}`
+    );
+    this.db.persist();
 
     return { ok: true, status: 201, customer: this.getCustomerById(customerId) };
   }
@@ -326,6 +255,8 @@ export class CustomerService {
     if (!customer) return null;
 
     this.logAudit('EXPORT', 'customer', id, `Exported GDPR DSAR package for ${customer.email}`);
+    this.db.persist();
+
     return {
       exported_at: new Date().toISOString(),
       regulation: 'GDPR Article 15 — Data Subject Access Request',
@@ -366,7 +297,7 @@ export class CustomerService {
         c.status, c.tier, c.lifetime_value, c.country,
         c.consent_marketing ? 'true' : 'false',
         c.consent_analytics ? 'true' : 'false',
-        c.tags.join(';'),
+        (c.tags || []).join(';'),
         c.notes,
         c.created_at,
       ];
@@ -374,6 +305,7 @@ export class CustomerService {
     }
 
     this.logAudit('EXPORT', 'customer_batch', 'csv', `Exported ${items.length} customer records to CSV`);
+    this.db.persist();
     return lines.join('\r\n');
   }
 
@@ -415,6 +347,7 @@ export class CustomerService {
     }
 
     this.logAudit('IMPORT', 'customer_batch', 'csv', `CSV import: ${imported} imported, ${skipped} skipped`);
+    this.db.persist();
     return {
       ok: true,
       status: 200,
@@ -426,8 +359,8 @@ export class CustomerService {
 
   listAuditLogs(limit = 50) {
     const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 200);
-    return this.db
-      .prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?')
-      .all(safeLimit);
+    return [...this.db.state.audit_logs]
+      .sort((a, b) => b.id - a.id)
+      .slice(0, safeLimit);
   }
 }
